@@ -29,9 +29,9 @@ import {
   emptyWeek,
   cloneSetpoints,
   sortedSetpoints,
-  formatTemp,
 } from './model.js';
 import { fetchWeekForClimate, writeWeek, subscribeScheduleChanges, Hass } from './scheduler-api.js';
+import { ZoneConfig, resolveZones, zoneLabel } from './zones.js';
 import type { HvacSchedulerCardConfig } from './editor.js';
 import type { SetpointDialogConfig } from './setpoint-dialog.js';
 
@@ -69,6 +69,9 @@ export class HvacSchedulerCard extends LitElement {
   private _hass?: Hass;
 
   @state() private _config?: HvacSchedulerCardConfig;
+  @state() private _zones: ZoneConfig[] = [];
+  /** Climate entity whose schedule is being viewed/edited */
+  @state() private _activeEntity: string | null = null;
   @state() private _week: WeekModel = emptyWeek();
   @state() private _ownedEntities: Record<string, string[]> = {};
   @state() private _dirty = false;
@@ -133,8 +136,20 @@ export class HvacSchedulerCard extends LitElement {
   // ── Lovelace API ──────────────────────────────────────────────
 
   setConfig(config: HvacSchedulerCardConfig) {
-    if (!config.entity) {
-      throw new Error('hvac-scheduler-card: "entity" (a climate entity_id) is required');
+    const zones = resolveZones(config);
+    if (zones.length === 0) {
+      throw new Error('hvac-scheduler-card: "entity" or "entities" (climate entity ids) is required');
+    }
+    this._zones = zones;
+    if (!zones.some((z) => z.entity === this._activeEntity)) {
+      // The edited zone is gone: never let its pending edits be saved to another zone
+      this._clearAutosave();
+      this._dirty = false;
+      this._week = emptyWeek();
+      this._ownedEntities = {};
+      this._copiedDay = null;
+      this._dialogOpen = false;
+      this._activeEntity = zones[0].entity;
     }
     this._config = {
       min_temp: DEFAULT_MIN_TEMP,
@@ -142,7 +157,7 @@ export class HvacSchedulerCard extends LitElement {
       step: DEFAULT_STEP,
       ...config,
     };
-    console.log('[hvac-scheduler] setConfig called, entity=', config.entity, 'hass already set=', !!this._hass);
+    console.log('[hvac-scheduler] setConfig called, zones=', zones.map((z) => z.entity), 'hass already set=', !!this._hass);
     // Sync _activeMode from live device state if hass is already available
     if (this._hass) {
       this._syncActiveModeFromDevice();
@@ -157,7 +172,13 @@ export class HvacSchedulerCard extends LitElement {
     const prev = this._hass;
     this._hass = hass;
 
-    const entity = this._config?.entity;
+    // _hass isn't reactive (it changes on every HA event), so re-render only
+    // when one of our zones changed, to keep the tab temperatures live.
+    if (this._zones.some((z) => prev?.states[z.entity] !== hass?.states[z.entity])) {
+      this.requestUpdate();
+    }
+
+    const entity = this._activeEntity;
     console.log('[hvac-scheduler] hass set, entity=', entity, 'loadedFor=', this._loadedForEntity, 'mode=', this._activeMode, 'loading=', this._loading, 'config set=', !!this._config);
 
     // On the first hass assignment, sync active mode and subscribe to changes
@@ -204,13 +225,15 @@ export class HvacSchedulerCard extends LitElement {
   // ── Load ────────────────────────────────────────────────────────
 
   private async _loadSchedule(hass: Hass) {
-    const entity = this._config?.entity;
+    const entity = this._activeEntity;
     if (!entity) return;
     const mode = this._activeMode;
     this._loading = true;
     this._error = null;
     try {
       const { week, ownedEntities } = await fetchWeekForClimate(hass, entity, mode);
+      // Zone or mode changed while fetching: drop this result, reload below
+      if (entity !== this._activeEntity || mode !== this._activeMode) return;
       this._week = week;
       this._ownedEntities = ownedEntities;
       this._loadedForEntity = entity;
@@ -220,13 +243,21 @@ export class HvacSchedulerCard extends LitElement {
       this._error = `Failed to load schedule: ${(e as Error).message}`;
     } finally {
       this._loading = false;
+      if (entity !== this._activeEntity || mode !== this._activeMode) {
+        void this._loadSchedule(this._hass ?? hass);
+      }
     }
   }
 
   // ── Save ────────────────────────────────────────────────────────
 
-  private _scheduleAutosave() {
+  private _clearAutosave() {
     if (this._autosaveTimer !== undefined) clearTimeout(this._autosaveTimer);
+    this._autosaveTimer = undefined;
+  }
+
+  private _scheduleAutosave() {
+    this._clearAutosave();
     this._autosaveTimer = setTimeout(() => {
       this._autosaveTimer = undefined;
       void this._save();
@@ -234,7 +265,8 @@ export class HvacSchedulerCard extends LitElement {
   }
 
   private async _save() {
-    if (!this.hass || !this._config) return;
+    const entity = this._activeEntity;
+    if (!this.hass || !entity) return;
     if (this._saving) {
       // An in-flight save is already running; queue a follow-up flush
       this._savePending = true;
@@ -245,7 +277,7 @@ export class HvacSchedulerCard extends LitElement {
     try {
       await writeWeek({
         hass: this.hass,
-        climateEntityId: this._config.entity,
+        climateEntityId: entity,
         scheduleMode: this._activeMode,
         week: this._week,
         previousOwnedEntities: this._ownedEntities,
@@ -275,9 +307,9 @@ export class HvacSchedulerCard extends LitElement {
       setpoint: { time: defaultTime } as Setpoint,
       isNew: true,
       hvacMode: mode,
-      minTemp: this._config.min_temp ?? DEFAULT_MIN_TEMP,
-      maxTemp: this._config.max_temp ?? DEFAULT_MAX_TEMP,
-      step: this._config.step ?? DEFAULT_STEP,
+      minTemp: this._limits().min,
+      maxTemp: this._limits().max,
+      step: this._limits().step,
       unit: this._unit(),
       // Single-element list hides the per-setpoint mode selector in the dialog
       availableModes: [mode],
@@ -293,9 +325,9 @@ export class HvacSchedulerCard extends LitElement {
       setpoint,
       isNew: false,
       hvacMode: mode,
-      minTemp: this._config.min_temp ?? DEFAULT_MIN_TEMP,
-      maxTemp: this._config.max_temp ?? DEFAULT_MAX_TEMP,
-      step: this._config.step ?? DEFAULT_STEP,
+      minTemp: this._limits().min,
+      maxTemp: this._limits().max,
+      step: this._limits().step,
       unit: this._unit(),
       // Single-element list hides the per-setpoint mode selector in the dialog
       availableModes: [mode],
@@ -363,15 +395,25 @@ export class HvacSchedulerCard extends LitElement {
 
   // ── Helpers ─────────────────────────────────────────────────────
 
+  /** Temperature limits for the active zone (zone override, then card, then default). */
+  private _limits(): { min: number; max: number; step: number } {
+    const zone = this._zones.find((z) => z.entity === this._activeEntity);
+    return {
+      min: zone?.min_temp ?? this._config?.min_temp ?? DEFAULT_MIN_TEMP,
+      max: zone?.max_temp ?? this._config?.max_temp ?? DEFAULT_MAX_TEMP,
+      step: zone?.step ?? this._config?.step ?? DEFAULT_STEP,
+    };
+  }
+
   private _unit(): string {
     if (this._config?.temperature_unit) return this._config.temperature_unit;
-    const entity = this._config?.entity;
+    const entity = this._activeEntity;
     const attrs = entity ? this.hass?.states[entity]?.attributes : undefined;
     return (attrs?.temperature_unit as string | undefined) ?? DEFAULT_UNIT;
   }
 
   private _availableModes(): string[] {
-    const entity = this._config?.entity;
+    const entity = this._activeEntity;
     const attrs = entity ? this.hass?.states[entity]?.attributes : undefined;
     return (attrs?.hvac_modes as string[] | undefined) ?? ['heat', 'cool', 'heat_cool', 'off'];
   }
@@ -391,14 +433,14 @@ export class HvacSchedulerCard extends LitElement {
   /** Whether the current entity+mode is already loaded (avoids redundant fetches). */
   private _isLoadedForCurrentContext(): boolean {
     return (
-      this._loadedForEntity === this._config?.entity &&
+      this._loadedForEntity === this._activeEntity &&
       this._loadedForMode === this._activeMode
     );
   }
 
   /** Sync _activeMode to the device's current state without triggering a reload. */
   private _syncActiveModeFromDevice() {
-    const entity = this._config?.entity;
+    const entity = this._activeEntity;
     if (!entity || !this._hass) return;
     const deviceMode = this._hass.states[entity]?.state;
     const bucket = deviceMode ? scheduleModeForDeviceMode(deviceMode) : null;
@@ -414,16 +456,50 @@ export class HvacSchedulerCard extends LitElement {
     }
   }
 
+  /** Save pending edits now. Returns false if they could not be saved. */
+  private async _flushEdits(): Promise<boolean> {
+    if (!this._dirty) return true;
+    this._clearAutosave();
+    await this._save();
+    return !this._dirty;
+  }
+
+  /** Switch to another zone; stays put if the current zone's edits fail to save. */
+  private async _selectZone(entity: string) {
+    if (entity === this._activeEntity) return;
+    if (!(await this._flushEdits())) return;
+    this._activeEntity = entity;
+    this._copiedDay = null;
+    this._dialogOpen = false;
+    this._week = emptyWeek();
+    this._ownedEntities = {};
+    this._syncActiveModeFromDevice();
+    if (this._hass && !this._loading) {
+      void this._loadSchedule(this._hass);
+    }
+  }
+
+  private _renderZoneTab(zone: ZoneConfig) {
+    const attrs = this._hass?.states[zone.entity]?.attributes;
+    const current = attrs?.current_temperature;
+    const active = zone.entity === this._activeEntity;
+    return html`
+      <button
+        class="mode-tab ${active ? 'active' : ''}"
+        aria-pressed=${active ? 'true' : 'false'}
+        ?disabled=${this._loading || this._saving}
+        @click=${() => this._selectZone(zone.entity)}
+      >
+        ${zoneLabel(zone, attrs?.friendly_name as string | undefined)}
+        ${typeof current === 'number' ? html`<span class="zone-temp">${Math.round(current)}°</span>` : nothing}
+      </button>
+    `;
+  }
+
   /** Switch the displayed schedule mode; flush any pending save first. */
   private async _selectMode(mode: ScheduleMode) {
     if (mode === this._activeMode) return;
-    if (this._dirty) {
-      if (this._autosaveTimer !== undefined) {
-        clearTimeout(this._autosaveTimer);
-        this._autosaveTimer = undefined;
-      }
-      await this._save();
-    }
+    if (!(await this._flushEdits())) return;
     this._activeMode = mode;
     if (this._hass && !this._loading) {
       void this._loadSchedule(this._hass);
@@ -518,6 +594,10 @@ export class HvacSchedulerCard extends LitElement {
       transition: background 0.15s, color 0.15s;
     }
 
+    .zone-tabs { flex-wrap: wrap; }
+    .zone-tabs .mode-tab { flex: 1 1 110px; }
+    .zone-temp { opacity: 0.75; margin-left: 4px; }
+
     .mode-tab.active {
       background: var(--primary-color, #03a9f4);
       color: var(--text-primary-color, #fff);
@@ -557,6 +637,11 @@ export class HvacSchedulerCard extends LitElement {
           </div>
         </div>
 
+        <!-- Zone tabs -->
+        ${this._zones.length > 1 ? html`
+          <div class="mode-tabs zone-tabs">${this._zones.map((z) => this._renderZoneTab(z))}</div>
+        ` : nothing}
+
         <!-- Mode tabs -->
         ${scheduleModes.length > 1 ? html`
           <div class="mode-tabs">
@@ -576,8 +661,8 @@ export class HvacSchedulerCard extends LitElement {
         <!-- Week grid -->
         <week-grid
           .week=${this._week}
-          .minTemp=${this._config.min_temp ?? DEFAULT_MIN_TEMP}
-          .maxTemp=${this._config.max_temp ?? DEFAULT_MAX_TEMP}
+          .minTemp=${this._limits().min}
+          .maxTemp=${this._limits().max}
           .unit=${this._unit()}
           .hvacMode=${activeMode}
           .copiedDay=${this._copiedDay}

@@ -6,12 +6,15 @@
 
 import { LitElement, html, css } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
+import { ZoneConfig, resolveZones, toggleZone } from './zones.js';
 import { DEFAULT_MAX_TEMP, DEFAULT_MIN_TEMP, DEFAULT_STEP } from './const.js';
 
 export interface HvacSchedulerCardConfig {
   type: string;
-  /** climate.* entity id */
-  entity: string;
+  /** Single climate.* entity id (use `entities` for several zones) */
+  entity?: string;
+  /** Climate zones shown as tabs; takes precedence over `entity` */
+  entities?: Array<string | ZoneConfig>;
   /** Optional card title override */
   name?: string;
   /** Min temperature (defaults to 60) */
@@ -57,6 +60,8 @@ export class HvacSchedulerCardEditor extends LitElement {
       box-sizing: border-box;
     }
 
+    .zone { display: flex; align-items: center; gap: 8px; color: var(--primary-text-color); }
+
     .row-2 {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -76,7 +81,11 @@ export class HvacSchedulerCardEditor extends LitElement {
 
   private _valueChanged(field: keyof HvacSchedulerCardConfig, value: unknown) {
     if (!this.config) return;
-    const newConfig = { ...this.config, [field]: value };
+    this._emit({ ...this.config, [field]: value });
+  }
+
+  private _emit(newConfig: HvacSchedulerCardConfig) {
+    this.config = newConfig;
     this.dispatchEvent(new CustomEvent('config-changed', {
       detail: { config: newConfig },
       bubbles: true,
@@ -89,18 +98,23 @@ export class HvacSchedulerCardEditor extends LitElement {
 
     const entities = this._climateEntities();
     const cfg = this.config;
+    const selected = new Set(resolveZones(cfg).map(z => z.entity));
 
     return html`
       <div class="form">
         <div class="form-row">
-          <label>Climate Entity</label>
-          <select
-            .value=${cfg.entity ?? ''}
-            @change=${(e: Event) => this._valueChanged('entity', (e.target as HTMLSelectElement).value)}
-          >
-            <option value="">— select entity —</option>
-            ${entities.map(e => html`<option value=${e} ?selected=${cfg.entity === e}>${e}</option>`)}
-          </select>
+          <label>Zones</label>
+          ${entities.map(e => html`
+            <label class="zone">
+              <input
+                type="checkbox"
+                .checked=${selected.has(e)}
+                ?disabled=${selected.size === 1 && selected.has(e)}
+                @change=${(ev: Event) => this._emit(toggleZone(cfg, e, (ev.target as HTMLInputElement).checked))}
+              />
+              ${(this.hass?.states[e]?.attributes.friendly_name as string | undefined) ?? e}
+            </label>
+          `)}
         </div>
 
         <div class="form-row">

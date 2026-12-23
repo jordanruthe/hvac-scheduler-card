@@ -51,11 +51,28 @@ step: 1                           # optional temperature step (default: 1)
 temperature_unit: "°F"            # optional — auto-detected from HA
 ```
 
+### Multiple zones
+
+List several thermostats under `entities` to manage them all from one card. Each zone gets a tab and keeps its own independent schedule.
+
+```yaml
+type: custom:hvac-scheduler-card
+name: Heating
+entities:
+  - entity: climate.main
+    name: Main
+  - entity: climate.guest_bedroom
+    name: Guest
+    min_temp: 50      # optional per-zone min_temp / max_temp / step
+  - climate.office    # plain entity ids work too
+```
+
 ### Config options
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `entity` | string | **required** | `climate.*` entity to schedule |
+| `entity` | string | — | `climate.*` entity to schedule (required unless `entities` is set) |
+| `entities` | list | — | Several `climate.*` zones, shown as tabs; takes precedence over `entity` |
 | `name` | string | `HVAC Schedule` | Card title |
 | `min_temp` | number | `60` | Minimum temperature for the stepper |
 | `max_temp` | number | `90` | Maximum temperature for the stepper |
